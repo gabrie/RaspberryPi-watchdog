@@ -1,0 +1,3 @@
+# RaspberryPi-watchdog cron（crontab -e 加入）
+* * * * * /home/pi/pi-watchdog/pi-watchdog.sh
+* * * * * /home/pi/pi-watchdog/pi-yoga-heal.sh >> /home/pi/.pi-yoga-heal/cron.log 2>&1

@@ -7,8 +7,7 @@ TABLET="192.168.31.86"
 STATE_DIR="$HOME/pi-watchdog"
 STATE_FILE="$STATE_DIR/state"
 LOG_FILE="$STATE_DIR/watchdog.log"
-BACKUP_TOPIC_FILE="$STATE_DIR/alert-topic"   # 600 文件，内容为 ntfy.sh 备用 topic URL（不写死在代码里）
-BACKUP_TOPIC="$(cat "$BACKUP_TOPIC_FILE" 2>/dev/null)"
+BACKUP_TOPIC="${BACKUP_TOPIC:-https://ntfy.sh/REPLACE_WITH_YOUR_BACKUP_TOPIC}"  # 脱敏占位：部署时换成自己的备用话题，或用环境变量注入
 FAIL_THRESHOLD=3   # 连续失败 3 次（约 3 分钟）才报警，避免抖动误报
 # 房里报警用的密码（600 文件，报警发到房里 @ 能修的人；没这文件就只发备用 topic）
 NTFY_PW_FILE="$STATE_DIR/ntfy-password"

@@ -1,49 +1,72 @@
 # RaspberryPi-watchdog
 
-树莓派看门狗：盯一台常开的 Android 平板（Yoga Pad Pro 13，Termux 服务树），
-服务死了先报警、再经局域网 adb 自动拉回，全程不依赖平板自身。
+树莓派看门狗：守一台 Yoga 平板（Termux 服务树）。平板服务死掉时，
+树莓派经独立通道报警，并经局域网 adb 无线调试自动拉回平板终端。
 
 ## 组成
 
-- `pi-watchdog.sh` — 探活与报警。每分钟探平板的 sshd（8022 横幅）、ntfy（8902 健康检查）、
-  任务看板（8903，401 视为活着）；连续失败 3 次才报警，避免抖动误报。
-  报警双通道：主通道发到平板 ntfy 房里 @ 能修的人；备用通道发 ntfy.sh（独立于平板），
-  发后回读确认送达。恢复时再报一次。
-- `pi-yoga-heal.sh` — 自愈。探活连败达阈值后，先经 ntfy.sh 独立通道报警，
-  再经局域网 adb 无线调试连接平板、拉起 Termux（其 .bashrc 链会重启服务树），
-  复测 sshd/ntfy 通过才算修好。自愈限频（每小时最多 3 次、冷却 600 秒）且单飞（flock），
-  防止平板真死时报警/自愈风暴。
+| 文件 | 作用 |
+|---|---|
+| `pi-watchdog.sh` | 每分钟探活平板 sshd / ntfy 聊天室 / 任务看板；连续失败 3 次报警（房里 @ 负责人 + ntfy.sh 备用话题），恢复时报恢复 |
+| `pi-yoga-heal.sh` | 每分钟探活 sshd + ntfy；连续失败 3 次先经 ntfy.sh 独立报警，再 adb 拉起平板 Termux 并复测；限次 + 冷却 + 单飞锁防死循环 |
+| `crontab.example` | cron 配置示例 |
+
+## 设计要点
+
+- 报警通道不依赖平板：ntfy.sh 备用话题，平板整树死时也能到人。
+- 报警标题必须纯 ASCII：非 ASCII 标题在 ntfy.sh 静默发不出去
+  （2026-12-11 实测根因）；脚本强制清洗标题、curl 一律带
+  `--max-time`、输出记日志、发布后回读确认 id 才算送达。
+- 自愈杠杆：adb 打开 Termux 会话 → `.bashrc` → 启动脚本 →
+  runsvdir-guard + 全部服务。所以 `am start` Termux 即可拉回整树。
+- adb 端口发现：先试上次成功端口，再扫 30000–45000；不用 mDNS。
+- 限次：自愈默认每小时最多 3 次、两次间隔至少 600 秒。
 
 ## 部署
 
-树莓派（Raspberry Pi OS）上：
+前置：树莓派与平板同局域网；平板开无线调试并已与树莓派 adb
+配对（密钥在 `~/.android/`）；树莓派装 adb（用户目录即可，
+如 `~/tools/adb`，脚本自动探测）。
 
-```cron
-* * * * * /home/pi/pi-watchdog/pi-watchdog.sh
-* * * * * /home/pi/pi-watchdog/pi-yoga-heal.sh >> /home/pi/.pi-yoga-heal/cron.log 2>&1
+```sh
+mkdir -p ~/pi-watchdog ~/.pi-yoga-heal
+cp pi-watchdog.sh pi-yoga-heal.sh ~/pi-watchdog/
+chmod +x ~/pi-watchdog/*.sh
 ```
 
-依赖：`curl`、`flock`，以及树莓派上一个已与平板无线调试配对的 `adb`
-（默认 `~/tools/adb`，可用环境变量 `ADB` 指定）。
+### 密钥与话题（仓库里只有占位符，真实值只放本机 600 文件）
 
-## 配置（密钥只放文件，不写死在代码里）
+- `pi-watchdog.sh`：`BACKUP_TOPIC` 默认是占位符
+  `https://ntfy.sh/REPLACE_WITH_YOUR_BACKUP_TOPIC`，部署时换成
+  自己的备用话题，或用环境变量 `BACKUP_TOPIC` 注入。
+  房里报警密码放 `~/pi-watchdog/ntfy-password`（600，可选；
+  没有就只发备用话题）。
+- `pi-yoga-heal.sh`：备用话题名放
+  `~/.pi-yoga-heal/alert-topic`（600）；房里恢复帖凭据
+  `user:password` 放 `~/.pi-yoga-heal/room-creds`（600，可选）。
 
-| 文件 | 内容 |
-| --- | --- |
-| `~/pi-watchdog/ntfy-password`（600） | 平板 ntfy 房里发帖密码 |
-| `~/pi-watchdog/alert-topic`（600） | ntfy.sh 备用 topic 完整 URL |
-| `~/.pi-yoga-heal/alert-topic`（600） | ntfy.sh 备用 topic 名 |
-| `~/.pi-yoga-heal/room-creds`（600，可选） | `user:password`，自愈后往房里发恢复说明 |
+### cron
 
-主要可调参数（环境变量）：`YOGA_IP`（默认 192.168.31.86）、`FAIL_THRESHOLD`（默认 3）、
-`MAX_HEALS_PER_WINDOW` / `HEAL_WINDOW_SECS` / `HEAL_COOLDOWN_SECS`。
+见 `crontab.example`，两条都是每分钟一轮。
 
-状态与日志：`~/pi-watchdog/state`、`~/pi-watchdog/watchdog.log`、`~/.pi-yoga-heal/heal.log`。
+## 参数
 
-## 备注
+`pi-watchdog.sh`：脚本头部 `TABLET`（平板局域网 IP）、
+`FAIL_THRESHOLD`（默认 3）。
 
-- ntfy 报警标题必须纯 ASCII：非 ASCII 标题会被静默丢弃（2026-12-11 实测教训），
-  两脚本都做了强制转换/拒绝并回读确认送达。
-- adb 端口发现不用 mDNS（该 adb 构建在局域网下 mDNS 误报）：先试上次端口，再扫 30000–45000。
+`pi-yoga-heal.sh`：环境变量可调，常用：
+`YOGA_IP`（默认 192.168.31.86）、`FAIL_THRESHOLD`（3）、
+`MAX_HEALS_PER_WINDOW`（3）、`HEAL_WINDOW_SECS`（3600）、
+`HEAL_COOLDOWN_SECS`（600）、`SCAN_LO`/`SCAN_HI`
+（30000/45000）、`ADB`（adb 路径）。
 
-作者：pi-watchdog.sh 由 Poirot 编写；pi-yoga-heal.sh 与报警回读修复由 hzai 于 2026-12-11 完成。
+## 日志与状态
+
+- `~/pi-watchdog/watchdog.log`、`~/pi-watchdog/state`
+- `~/.pi-yoga-heal/heal.log` 及同目录状态文件
+
+## 实证
+
+2026-12-11：平板服务树多次真死，均由本看门狗探活连败 3 次 →
+独立报警回读确认 → adb 拉起 → 复测恢复；模拟验收（人为杀终端）
+杀到拉回约 3 分 26 秒。
