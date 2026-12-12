@@ -36,9 +36,10 @@ chmod +x ~/pi-watchdog/*.sh
 
 ### 密钥与话题（仓库里只有占位符，真实值只放本机 600 文件）
 
-- `pi-watchdog.sh`：`BACKUP_TOPIC` 默认是占位符
-  `https://ntfy.sh/REPLACE_WITH_YOUR_BACKUP_TOPIC`，部署时换成
-  自己的备用话题，或用环境变量 `BACKUP_TOPIC` 注入。
+- `pi-watchdog.sh`：备用话题名放 `~/pi-watchdog/backup-topic`
+  （600，内容为话题名或完整 URL），或用环境变量 `BACKUP_TOPIC`
+  （完整 URL）注入。两者都没有、或仍是占位符时，脚本不发备用
+  通道、只在日志报错（fail-closed，绝不发到公开可猜的话题）。
   房里报警密码放 `~/pi-watchdog/ntfy-password`（600，可选；
   没有就只发备用话题）。
 - `pi-yoga-heal.sh`：备用话题名放
