@@ -23,6 +23,18 @@ ADB="${ADB:-$HOME/tools/adb}"; [ -x "$ADB" ] || ADB=adb
 LAST_PORT_FILE="$HOME/.pi-yoga-heal/adb-last-port"
 PW=$(cat "$HOME/ntfy-pi/watchdog.password" 2>/dev/null)
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; }
+# A restart can take >60s (broadcast retries), longer than the 1-minute
+# cron interval. Without a lock the next cron invocation overlaps and
+# restarts Tailscale a second time, double-counting restart history and
+# burning the hourly quota (real double restart 2026-12-18 17:49-17:50,
+# quota then blocked a real recovery at 18:00). Skip if already running.
+LOCK="$HOME/.pi-yoga-heal/relay-watch.lock"
+mkdir -p "$(dirname "$LOCK")"
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  log "relay-watch already running; skip overlapping cron invocation"
+  exit 0
+fi
 alarm(){ # title msg priority
   resp=$(curl -s --connect-timeout 5 --max-time 10 -u "watchdog:$PW" -H "Title: $1" -H "Priority: ${3:-high}" --data-raw "$2" http://127.0.0.1:8903/watchdog 2>/dev/null)
   id=$(printf '%s' "$resp" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -68,13 +80,16 @@ restart_tailscale(){ # returns 0 if restart executed, 1 if skipped/failed
   # Tailscale documented external start is the CONNECT_VPN broadcast.
   # A single broadcast 5s after start can be swallowed before the app is
   # ready (real round 2026-12-18 16:17: broadcast result=0, tun0 never
-  # came up). Retry the broadcast until tun0 has an inet address.
+  # came up). Retry the broadcast until the tunnel has an inet address.
+  # The tunnel interface is NOT always tun0: after a restart Android may
+  # name it tun1/tun2 (seen 2026-12-18 18:00, tun1 with the correct IP
+  # while tun0 did not exist). Match any tun<N> with an inet address.
   tun=""
   attempt=1
   while [ "$attempt" -le 6 ]; do
     timeout 20 "$ADB" -s "$serial" shell am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver >> "$LOG" 2>&1
     sleep 10
-    tun=$(timeout 15 "$ADB" -s "$serial" shell 'ip addr show tun0' 2>/dev/null | grep -o 'inet [0-9.]*' | head -1)
+    tun=$(timeout 15 "$ADB" -s "$serial" shell 'ip -o addr show' 2>/dev/null | tr -d '\r' | awk '$2 ~ /^tun[0-9]+$/ && $3 == "inet" {print $2" inet "$4; exit}' | sed 's#/.*##')
     log "CONNECT_VPN attempt $attempt tun=${tun:-none}"
     [ -n "$tun" ] && break
     attempt=$((attempt+1))
