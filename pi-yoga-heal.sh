@@ -21,6 +21,14 @@
 #   ~/.termux/boot/start-node.sh when the sentinel is absent;
 #   start-node.sh starts runsvdir-guard, wave2 services, wake-lock.
 #   So `am start com.termux/.app.TermuxActivity` is the heal lever.
+# - 2026-12-17 (hzai): am start alone is a no-op when Termux is still
+#   alive but sshd is dead (sentinel process alive -> .bashrc skips
+#   start-node.sh, nothing restarts sshd). Lever is now force-stop
+#   Termux first, then am start: full service-tree restart brings
+#   runsvdir/sshd back. Guard: only force-stop when adb shows sshd
+#   pid missing or 8022 not listening; if both are present the LAN
+#   probe failure is a network-path problem and killing healthy
+#   services would not fix it.
 #
 # Config via environment or files next to this script (never hardcode
 # secrets here):
@@ -39,7 +47,7 @@ ROOM_URL="${ROOM_URL:-http://$YOGA_IP:8902/muses}"
 FAIL_THRESHOLD="${FAIL_THRESHOLD:-3}"
 MAX_HEALS_PER_WINDOW="${MAX_HEALS_PER_WINDOW:-3}"
 HEAL_WINDOW_SECS="${HEAL_WINDOW_SECS:-3600}"
-HEAL_COOLDOWN_SECS="${HEAL_COOLDOWN_SECS:-600}"
+HEAL_COOLDOWN_SECS="${HEAL_COOLDOWN_SECS:-180}"
 SCAN_LO="${SCAN_LO:-30000}"
 SCAN_HI="${SCAN_HI:-45000}"
 ADB="${ADB:-$HOME/tools/adb}"
@@ -148,10 +156,19 @@ adb_connect() {
 }
 
 heal_tablet() {
-  local serial
+  local serial sshd_pid listen
   serial="$(adb_connect)" || return 1
-  log "heal: adb serial=$serial, waking screen and starting Termux"
+  sshd_pid="$("$ADB" -s "$serial" shell pidof sshd 2>/dev/null | tr -d '\r')"
+  listen="$("$ADB" -s "$serial" shell 'grep -i :1F56 /proc/net/tcp' 2>/dev/null | grep -c ' 0A ' || true)"
+  log "heal: adb serial=$serial sshd_pid=${sshd_pid:-none} listen8022=$listen"
   "$ADB" -s "$serial" shell input keyevent KEYCODE_WAKEUP >> "$LOG" 2>&1
+  if [ -n "$sshd_pid" ] && [ "${listen:-0}" -ge 1 ]; then
+    log "heal: sshd alive and listening per adb; LAN probe failure is network-path, NOT force-stopping healthy Termux"
+  else
+    log "heal: force-stopping Termux for full service-tree restart"
+    "$ADB" -s "$serial" shell am force-stop com.termux >> "$LOG" 2>&1
+    sleep 5
+  fi
   # Opening Termux runs .bashrc -> start-node.sh -> runsvdir-guard etc.
   "$ADB" -s "$serial" shell am start -n com.termux/.app.TermuxActivity \
     >> "$LOG" 2>&1

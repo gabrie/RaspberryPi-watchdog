@@ -1,3 +1,7 @@
-# RaspberryPi-watchdog cron（crontab -e 加入）
-* * * * * /home/pi/pi-watchdog/pi-watchdog.sh
+# Raspberry Pi outer watchdog crontab (2026-12-18)
+* * * * * /home/pi/pi-watchdog/pi-watchdog-v3.sh
 * * * * * /home/pi/pi-watchdog/pi-yoga-heal.sh >> /home/pi/.pi-yoga-heal/cron.log 2>&1
+* * * * * /home/pi/pi-watchdog/tailnet-probe.sh
+* * * * * /home/pi/pi-watchdog/relay-watch.sh
+# Tablet side: relay-probe.sh runs as a runit service on Yoga (Termux),
+# probing relay-only peers every minute; Pi reads its state over LAN ssh.
