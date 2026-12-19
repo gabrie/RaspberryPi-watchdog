@@ -11,6 +11,20 @@
 # Env overrides (simulation): RELAY_STATE_FILE (read local file instead
 # of ssh), RELAY_LOG, RELAY_ALERTED, RELAY_NOW, SIM=1 (SIM skips the real
 # restart unless SIM_RESTART=1), RELAY_RESTART_COOLDOWN, RELAY_RESTART_MAX
+# 2026-12-19 fix (11:07 incident): adb dropped mid-restart after force-stop,
+# all 6 CONNECT_VPN broadcasts went to a nonexistent device, tun stayed
+# down ~10min, and the failed attempt still burned hourly quota. Now every
+# adb step re-ensures the connection (disconnect+connect retry), and quota/
+# cooldown are recorded ONLY on verified success (new pid + tun inet).
+# A transmission failure records a short fail-cooldown instead, so the next
+# cron rounds retry recovery without burning the 3/hour quota.
+# 2026-12-19 statistics (relay-probe.log, 108 episodes): median interval
+# 9.8min, median 5 fails, 104/108 episodes self-recovered at <=6 fails,
+# while hzai deadman probes to Yoga mostly succeeded -- ICMP ping to idle
+# Muse VM peers is not representative of relay health; threshold 3 caused
+# 87 alarms + 53 Tailscale restarts in ~22h, each restart cutting VPN.
+# Alarm+restart threshold raised to 8 fails (~8min): normal flap (<=6)
+# only logged; real long outages (2026-12-18 58min/24min) still trigger.
 set -u
 LOG="${RELAY_LOG:-$HOME/pi-watchdog/relay-watch.log}"
 ALERTED="${RELAY_ALERTED:-$HOME/.pi-yoga-heal/relay-alerted}"
@@ -18,6 +32,9 @@ RESTART_LAST="${RELAY_RESTART_LAST:-$HOME/.pi-yoga-heal/relay-restart-last}"
 RESTART_HIST="${RELAY_RESTART_HIST:-$HOME/.pi-yoga-heal/relay-restart-history}"
 RESTART_COOLDOWN="${RELAY_RESTART_COOLDOWN:-600}"
 RESTART_MAX="${RELAY_RESTART_MAX:-3}"
+FAIL_LAST="${RELAY_FAIL_LAST:-$HOME/.pi-yoga-heal/relay-restart-fail-last}"
+FAIL_COOLDOWN="${RELAY_FAIL_COOLDOWN:-120}"
+FAIL_THRESHOLD="${RELAY_FAIL_THRESHOLD:-8}"
 YOGA_IP="${YOGA_IP:-192.168.31.86}"
 ADB="${ADB:-$HOME/tools/adb}"; [ -x "$ADB" ] || ADB=adb
 LAST_PORT_FILE="$HOME/.pi-yoga-heal/adb-last-port"
@@ -41,12 +58,50 @@ alarm(){ # title msg priority
   log "ALARM $1 id=${id:-FAILED} $2"
 }
 
-restart_tailscale(){ # returns 0 if restart executed, 1 if skipped/failed
-  local now last count port serial oldpid newpid
+SERIAL=""
+ensure_adb(){ # (re)connect adb to Yoga; sets SERIAL, returns 0 on success
+  local port i
+  port=$(tr -d ' \t\r\n' < "$LAST_PORT_FILE" 2>/dev/null)
+  [ -n "$port" ] || { log "adb ensure FAILED: no last port recorded"; return 1; }
+  SERIAL="$YOGA_IP:$port"
+  i=1
+  while [ "$i" -le 3 ]; do
+    timeout 15 "$ADB" connect "$SERIAL" >> "$LOG" 2>&1
+    if timeout 15 "$ADB" -s "$SERIAL" shell echo ok 2>/dev/null | grep -q ok; then
+      [ "$i" -gt 1 ] && log "adb reconnected on try $i serial=$SERIAL"
+      return 0
+    fi
+    log "adb ensure try $i failed serial=$SERIAL; disconnect+retry"
+    timeout 10 "$ADB" disconnect "$SERIAL" >> "$LOG" 2>&1
+    sleep 2
+    i=$((i+1))
+  done
+  log "adb ensure FAILED after 3 tries serial=$SERIAL"
+  return 1
+}
+adb_shell(){ # run adb shell cmd, reconnect+retry once on device drop; output to stdout
+  local out
+  out=$(timeout 20 "$ADB" -s "$SERIAL" shell "$@" 2>&1)
+  if printf '%s' "$out" | grep -qiE "device .*not found|offline|no devices"; then
+    log "adb dropped mid-command ($*): $out -- reconnecting"
+    if ensure_adb; then
+      out=$(timeout 20 "$ADB" -s "$SERIAL" shell "$@" 2>&1)
+    fi
+  fi
+  printf '%s\n' "$out"
+}
+record_fail(){ echo "$(date +%s)" > "$FAIL_LAST"; }
+
+restart_tailscale(){ # 0=verified success, 1=skipped(cooldown/quota), 2=transmission failed (quota NOT burned)
+  local now last flast count oldpid newpid tun attempt
   now=$(date +%s)
   last=$(cat "$RESTART_LAST" 2>/dev/null); case "$last" in *[!0-9]*|'') last=0;; esac
   if [ $((now-last)) -lt "$RESTART_COOLDOWN" ]; then
     log "tailscale restart skipped: cooldown $((now-last))s < ${RESTART_COOLDOWN}s"; return 1
+  fi
+  flast=$(cat "$FAIL_LAST" 2>/dev/null); case "$flast" in *[!0-9]*|'') flast=0;; esac
+  if [ $((now-flast)) -lt "$FAIL_COOLDOWN" ]; then
+    log "tailscale restart skipped: fail-cooldown $((now-flast))s < ${FAIL_COOLDOWN}s (last transmission failed, quota intact)"; return 1
   fi
   mkdir -p "$(dirname "$RESTART_HIST")"; touch "$RESTART_HIST"
   awk -v c=$((now-3600)) '$1>=c' "$RESTART_HIST" > "$RESTART_HIST.tmp" && mv "$RESTART_HIST.tmp" "$RESTART_HIST"
@@ -58,46 +113,54 @@ restart_tailscale(){ # returns 0 if restart executed, 1 if skipped/failed
     log "[SIM] would restart Tailscale app on Yoga via adb (dry-run)"
     echo "$now" > "$RESTART_LAST"; echo "$now" >> "$RESTART_HIST"; return 0
   fi
-  port=$(tr -d ' \t\r\n' < "$LAST_PORT_FILE" 2>/dev/null)
-  serial=""
-  if [ -n "$port" ]; then
-    timeout 15 "$ADB" connect "$YOGA_IP:$port" >> "$LOG" 2>&1
-    if timeout 15 "$ADB" -s "$YOGA_IP:$port" shell echo ok 2>/dev/null | grep -q ok; then
-      serial="$YOGA_IP:$port"
-    fi
+  if ! ensure_adb; then
+    log "tailscale restart FAILED: adb cannot reach Yoga; quota NOT burned"
+    record_fail; return 2
   fi
-  if [ -z "$serial" ]; then
-    log "tailscale restart FAILED: adb cannot reach Yoga (last port=${port:-none})"
-    return 1
-  fi
-  oldpid=$(timeout 15 "$ADB" -s "$serial" shell pidof com.tailscale.ipn 2>/dev/null | tr -d '\r')
-  log "restarting Tailscale app on Yoga via adb serial=$serial oldpid=${oldpid:-none}"
-  timeout 20 "$ADB" -s "$serial" shell am force-stop com.tailscale.ipn >> "$LOG" 2>&1
+  oldpid=$(adb_shell pidof com.tailscale.ipn | tr -d '\r' | head -1)
+  log "restarting Tailscale app on Yoga via adb serial=$SERIAL oldpid=${oldpid:-none}"
+  adb_shell am force-stop com.tailscale.ipn >> "$LOG" 2>&1
   sleep 3
-  timeout 20 "$ADB" -s "$serial" shell am start -n com.tailscale.ipn/.MainActivity >> "$LOG" 2>&1
+  # force-stop may itself drop the adb session (11:07); re-ensure before start
+  ensure_adb || { log "tailscale restart FAILED: adb lost after force-stop, reconnect failed; quota NOT burned"; record_fail; return 2; }
+  adb_shell am start -n com.tailscale.ipn/.MainActivity >> "$LOG" 2>&1
   sleep 5
   # MainActivity alone does not bring the VPN up (verified 2026-12-18);
-  # Tailscale documented external start is the CONNECT_VPN broadcast.
-  # A single broadcast 5s after start can be swallowed before the app is
-  # ready (real round 2026-12-18 16:17: broadcast result=0, tun0 never
-  # came up). Retry the broadcast until the tunnel has an inet address.
-  # The tunnel interface is NOT always tun0: after a restart Android may
-  # name it tun1/tun2 (seen 2026-12-18 18:00, tun1 with the correct IP
-  # while tun0 did not exist). Match any tun<N> with an inet address.
+  # CONNECT_VPN broadcast, retried until tun<N> has an inet address.
+  # Each attempt re-ensures adb first, so a mid-restart drop is recovered
+  # in-round instead of broadcasting to a nonexistent device (11:07).
   tun=""
   attempt=1
   while [ "$attempt" -le 6 ]; do
-    timeout 20 "$ADB" -s "$serial" shell am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver >> "$LOG" 2>&1
+    if ensure_adb; then
+      adb_shell am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver >> "$LOG" 2>&1
+    else
+      log "CONNECT_VPN attempt $attempt: adb unavailable, will retry"
+    fi
     sleep 10
-    tun=$(timeout 15 "$ADB" -s "$serial" shell 'ip -o addr show' 2>/dev/null | tr -d '\r' | awk '$2 ~ /^tun[0-9]+$/ && $3 == "inet" {print $2" inet "$4; exit}' | sed 's#/.*##')
+    if ensure_adb; then
+      tun=$(adb_shell 'ip -o addr show' | tr -d '\r' | awk '$2 ~ /^tun[0-9]+$/ && $3 == "inet" {print $2" inet "$4; exit}' | sed 's#/.*##')
+    else
+      tun=""
+    fi
     log "CONNECT_VPN attempt $attempt tun=${tun:-none}"
     [ -n "$tun" ] && break
     attempt=$((attempt+1))
   done
-  newpid=$(timeout 15 "$ADB" -s "$serial" shell pidof com.tailscale.ipn 2>/dev/null | tr -d '\r')
-  echo "$now" > "$RESTART_LAST"; echo "$now" >> "$RESTART_HIST"
-  log "tailscale restart done newpid=${newpid:-none} tun=${tun:-none} attempts=$attempt"
-  [ -n "$newpid" ] && [ -n "$tun" ]
+  [ "$attempt" -gt 6 ] && attempt=6
+  newpid=""
+  if ensure_adb; then
+    newpid=$(adb_shell pidof com.tailscale.ipn | tr -d '\r' | head -1)
+  fi
+  if [ -n "$newpid" ] && [ -n "$tun" ]; then
+    echo "$now" > "$RESTART_LAST"; echo "$now" >> "$RESTART_HIST"
+    rm -f "$FAIL_LAST"
+    log "tailscale restart done newpid=$newpid tun=$tun attempts=$attempt"
+    return 0
+  fi
+  log "tailscale restart FAILED newpid=${newpid:-none} tun=${tun:-none} attempts=$attempt; quota NOT burned, fail-cooldown ${FAIL_COOLDOWN}s then retry"
+  record_fail
+  return 2
 }
 prefix=""; [ "${SIM:-0}" = 1 ] && prefix="[SIM] "
 if [ -n "${RELAY_STATE_FILE:-}" ]; then
@@ -123,7 +186,9 @@ if [ "$age" -gt 180 ]; then
   fi
   exit 0
 fi
-if [ "$fails" -ge 3 ]; then
+if [ "$fails" -ge 3 ] && [ "$fails" -lt "$FAIL_THRESHOLD" ]; then
+  log "relay flap fails=$fails age=${age}s (below threshold $FAIL_THRESHOLD, log only, no alarm/restart)"
+elif [ "$fails" -ge "$FAIL_THRESHOLD" ]; then
   log "relay down fails=$fails age=${age}s"
   restart_tailscale; rrc=$?
   if [ ! -f "$ALERTED" ]; then
